@@ -1,0 +1,26 @@
+name: CD OIDC Authentication Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  test-cd-authentication:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Configure AWS credentials using OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::294488969775:role/GitHubActions-Staging-Deploy
+          aws-region: eu-north-1
+          role-session-name: GitHubActions-CD-Test
+          role-duration-seconds: 900
+
+      - name: Verify AWS identity
+        run: aws sts get-caller-identity
