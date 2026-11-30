@@ -60,3 +60,6 @@ credentials
 
 # Local backup files
 README-backup.md
+
+# Local Terraform plan output
+staging-plan.txt
