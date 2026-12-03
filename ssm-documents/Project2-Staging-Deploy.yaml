@@ -1,0 +1,62 @@
+
+schemaVersion: '2.2'
+
+description: >
+  Securely deploy a versioned Docker image from Amazon ECR
+  to the AWS Terraform Project 2 EC2 staging environment.
+
+parameters:
+  ImageTag:
+    type: String
+    description: >
+      The full 40-character Git commit SHA used as the
+      immutable Amazon ECR image tag.
+    allowedPattern: '^[0-9a-f]{40}$'
+    interpolationType: ENV_VAR
+
+mainSteps:
+  - action: aws:runShellScript
+    name: DeployStagingApplication
+
+    precondition:
+      StringEquals:
+        - platformType
+        - Linux
+
+    inputs:
+      timeoutSeconds: '300'
+
+      runCommand:
+        - |
+          set -eu
+
+          if [ -z "${SSM_ImageTag:-}" ]; then
+              echo "ERROR: ImageTag environment variable is missing."
+              exit 1
+          fi
+
+          if ! printf '%s\n' "$SSM_ImageTag" |
+              grep -Eq '^[0-9a-f]{40}$'; then
+              echo "ERROR: Invalid Git commit SHA."
+              exit 1
+          fi
+
+          if [ "$(id -u)" -ne 0 ]; then
+              echo "ERROR: Deployment must execute as root."
+              exit 1
+          fi
+
+          if [ ! -x /opt/aws-cicd-app/deploy.sh ]; then
+              echo "ERROR: Deployment script is missing or not executable."
+              exit 1
+          fi
+
+          if [ "$(stat -c '%u:%g:%a' /opt/aws-cicd-app/deploy.sh)" != "0:0:750" ]; then
+              echo "ERROR: Deployment script ownership or permissions are incorrect."
+              exit 1
+          fi
+
+          echo "Starting authorized staging deployment."
+          echo "Requested image tag: $SSM_ImageTag"
+
+          exec /bin/bash /opt/aws-cicd-app/deploy.sh "$SSM_ImageTag"
