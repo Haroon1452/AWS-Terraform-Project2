@@ -1,8 +1,6 @@
 
 name: Node.js CI/CD Pipeline
 
-
-
 on:
   push:
     branches: [main]
@@ -16,39 +14,58 @@ on:
       - 'cicd-app/**'
       - '.github/workflows/ci.yml'
 
-
-
 permissions:
   contents: read
-  pull-requests: read
-  id-token: write
+
+env:
+  AWS_REGION: eu-north-1
+  ECR_REPOSITORY: aws-cicd-app
+  STAGING_INSTANCE_ID: i-0346d78287f982a7f
+  SSM_DOCUMENT: Project2-Staging-Deploy
 
 jobs:
   build-and-test:
+    name: Build, Test and Publish
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    permissions:
+      contents: read
+      pull-requests: read
+      id-token: write
+
+    concurrency:
+      group: ci-${{ github.workflow }}-${{ github.sha }}
+      cancel-in-progress: false
+
+    outputs:
+      app_changed: ${{ steps.changes.outputs.app }}
+      image_ready: ${{ steps.publish.outputs.image_ready }}
 
     defaults:
       run:
         working-directory: cicd-app
-
+        shell: bash
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Check for application changes
         id: changes
-        uses: dorny/paths-filter@v3
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         with:
           filters: |
             app:
               - 'cicd-app/**'
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '24'
-
 
       - name: Install dependencies
         run: npm install
@@ -57,31 +74,284 @@ jobs:
         run: npm test
 
       - name: Build Docker image
-        run: docker build -t aws-cicd-app:latest .
-
-
+        run: |
+          docker build \
+            --platform linux/amd64 \
+            -t aws-cicd-app:latest .
 
       - name: Configure AWS credentials using OIDC
-        if: github.event_name == 'push' && steps.changes.outputs.app == 'true'
-        uses: aws-actions/configure-aws-credentials@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.changes.outputs.app == 'true'
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: arn:aws:iam::294488969775:role/GitHubActions-ECR-Push-Policy
-          aws-region: eu-north-1
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: GitHubActions-CI
+          role-duration-seconds: 1800
 
-      - name: Login to Amazon ECR
-        if: github.event_name == 'push' && steps.changes.outputs.app == 'true'
-        id: login-ecr
-        uses: aws-actions/amazon-ecr-login@v2
-
-      - name: Tag and push Docker image to ECR
-        if: github.event_name == 'push' && steps.changes.outputs.app == 'true'
+      - name: Check whether image already exists
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.changes.outputs.app == 'true'
+        id: image-check
         env:
-          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
-          ECR_REPOSITORY: aws-cicd-app
           IMAGE_TAG: ${{ github.sha }}
         run: |
-          docker tag aws-cicd-app:latest \
-            "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+          set -euo pipefail
 
-          docker push \
-            "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+          if RESULT=$(aws ecr describe-images \
+            --repository-name "$ECR_REPOSITORY" \
+            --image-ids imageTag="$IMAGE_TAG" \
+            --region "$AWS_REGION" \
+            --query 'imageDetails[0].imageDigest' \
+            --output text 2>&1); then
+
+            echo "Image already exists: $RESULT"
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+
+          elif grep -q 'ImageNotFoundException' <<< "$RESULT"; then
+
+            echo "Image does not exist. Publishing is required."
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+
+          else
+
+            echo "ERROR: Unable to verify ECR image."
+            echo "$RESULT"
+            exit 1
+
+          fi
+
+      - name: Login to Amazon ECR
+        if: steps.image-check.outputs.exists == 'false'
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd # v2.1.7
+
+      - name: Tag and push Docker image
+        if: steps.image-check.outputs.exists == 'false'
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          IMAGE_URI="$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+
+          docker tag aws-cicd-app:latest "$IMAGE_URI"
+          docker push "$IMAGE_URI"
+
+      - name: Verify published image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.changes.outputs.app == 'true'
+        id: publish
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          DIGEST=$(aws ecr describe-images \
+            --repository-name "$ECR_REPOSITORY" \
+            --image-ids imageTag="$IMAGE_TAG" \
+            --region "$AWS_REGION" \
+            --query 'imageDetails[0].imageDigest' \
+            --output text)
+
+          if [[ ! "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "ERROR: Invalid or missing image digest."
+            exit 1
+          fi
+
+          echo "Verified image digest: $DIGEST"
+          echo "image_ready=true" >> "$GITHUB_OUTPUT"
+
+  deploy-staging:
+    name: Deploy to EC2 Staging
+    needs: build-and-test
+
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.build-and-test.outputs.app_changed == 'true' && needs.build-and-test.outputs.image_ready == 'true'
+
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    permissions:
+      contents: read
+      id-token: write
+
+    concurrency:
+      group: project2-staging-deployment
+      cancel-in-progress: false
+
+    steps:
+
+      - name: Check for stale application deployment
+        id: freshness
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          get_app_tree() {
+            local ref="$1"
+            local root_tree
+            local app_tree
+
+            root_tree=$(gh api \
+              "repos/$GITHUB_REPOSITORY/commits/$ref" \
+              --jq '.commit.tree.sha') || return 1
+
+            if [[ ! "$root_tree" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "ERROR: Invalid root tree SHA for $ref" >&2
+              return 1
+            fi
+
+            app_tree=$(gh api \
+              "repos/$GITHUB_REPOSITORY/git/trees/$root_tree" \
+              --jq '.tree[] | select(.path == "cicd-app" and .type == "tree") | .sha') || return 1
+
+            if [[ ! "$app_tree" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "ERROR: Invalid application tree SHA for $ref" >&2
+              return 1
+            fi
+
+            printf '%s\n' "$app_tree"
+          }
+
+          if [[ ! "$IMAGE_TAG" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "ERROR: Invalid triggering commit SHA."
+            exit 1
+          fi
+
+          REQUESTED_APP_TREE=$(get_app_tree "$IMAGE_TAG")
+          LATEST_APP_TREE=$(get_app_tree "main")
+
+          echo "Requested commit: $IMAGE_TAG"
+          echo "Requested application tree: $REQUESTED_APP_TREE"
+          echo "Latest main application tree: $LATEST_APP_TREE"
+
+          if [[ "$REQUESTED_APP_TREE" != "$LATEST_APP_TREE" ]]; then
+            echo "Skipping stale application deployment."
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Application trees match. Deployment authorized."
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Configure deployment AWS credentials
+        if: steps.freshness.outputs.deploy == 'true'
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: arn:aws:iam::294488969775:role/GitHubActions-Staging-Deploy
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: GitHubActions-CD
+          role-duration-seconds: 2700
+
+      - name: Execute staging deployment
+        if: steps.freshness.outputs.deploy == 'true'
+        id: deploy
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$IMAGE_TAG" =~ ^[a-f0-9]{40}$ ]]; then
+            echo "ERROR: Invalid image tag."
+            exit 1
+          fi
+
+          COMMAND_ID=$(aws ssm send-command \
+            --document-name "$SSM_DOCUMENT" \
+            --document-version "2" \
+            --instance-ids "$STAGING_INSTANCE_ID" \
+            --parameters "ImageTag=$IMAGE_TAG" \
+            --timeout-seconds 600 \
+            --comment "GitHub Actions deployment: $IMAGE_TAG" \
+            --region "$AWS_REGION" \
+            --query 'Command.CommandId' \
+            --output text)
+
+          if [[ ! "$COMMAND_ID" =~ ^[a-f0-9-]{36}$ ]]; then
+            echo "ERROR: Invalid SSM command ID."
+            exit 1
+          fi
+
+          echo "SSM Command ID: $COMMAND_ID"
+          echo "command_id=$COMMAND_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for deployment result
+        if: steps.freshness.outputs.deploy == 'true'
+        env:
+          COMMAND_ID: ${{ steps.deploy.outputs.command_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          MAX_ATTEMPTS=150
+          POLL_INTERVAL=10
+
+          for ((attempt=1; attempt<=MAX_ATTEMPTS; attempt++)); do
+
+            if RESULT=$(aws ssm get-command-invocation \
+              --command-id "$COMMAND_ID" \
+              --instance-id "$STAGING_INSTANCE_ID" \
+              --region "$AWS_REGION" \
+              --query 'Status' \
+              --output text 2>&1); then
+
+              STATUS="$RESULT"
+
+            elif grep -q 'InvocationDoesNotExist' <<< "$RESULT"; then
+
+              echo "Waiting for SSM invocation to become available."
+              sleep "$POLL_INTERVAL"
+              continue
+
+            else
+
+              echo "ERROR: Unable to retrieve deployment status."
+              echo "$RESULT"
+              exit 1
+
+            fi
+
+            echo "Attempt $attempt/$MAX_ATTEMPTS: $STATUS"
+
+            case "$STATUS" in
+
+              Success)
+                aws ssm get-command-invocation \
+                  --command-id "$COMMAND_ID" \
+                  --instance-id "$STAGING_INSTANCE_ID" \
+                  --region "$AWS_REGION" \
+                  --query '{Status:Status,ResponseCode:ResponseCode,Output:StandardOutputContent,Errors:StandardErrorContent}' \
+                  --output json
+
+                echo "Staging deployment completed successfully."
+                exit 0
+                ;;
+
+              Pending|InProgress|Delayed|Cancelling)
+                sleep "$POLL_INTERVAL"
+                ;;
+
+              Failed|Cancelled|TimedOut)
+                aws ssm get-command-invocation \
+                  --command-id "$COMMAND_ID" \
+                  --instance-id "$STAGING_INSTANCE_ID" \
+                  --region "$AWS_REGION" \
+                  --query '{Status:Status,Details:StatusDetails,ResponseCode:ResponseCode,Output:StandardOutputContent,Errors:StandardErrorContent}' \
+                  --output json
+
+                echo "ERROR: Staging deployment failed."
+                exit 1
+                ;;
+
+              *)
+                echo "ERROR: Unexpected deployment status: $STATUS"
+                exit 1
+                ;;
+
+            esac
+
+          done
+
+          echo "ERROR: Deployment polling timed out."
+          echo "Review SSM command $COMMAND_ID before retrying."
+          exit 1
