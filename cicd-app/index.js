@@ -1,13 +1,8 @@
 
 const http = require("node:http");
+const { version } = require("./package.json");
 
 const PORT = process.env.PORT || 3000;
-
-const { after } = require("node:test");
-
-after(() => {
-  server.close();
-});
 
 const server = http.createServer((req, res) => {
   res.setHeader("Content-Type", "application/json");
@@ -16,8 +11,8 @@ const server = http.createServer((req, res) => {
     res.writeHead(200);
     res.end(JSON.stringify({
       application: "AWS CI/CD Portfolio API",
-      version: "1.0.0",
-      message: "Application is running successfully"
+      version: version,
+      message: "Application deployed successfully through CI/CD"
     }));
     return;
   }
@@ -36,14 +31,6 @@ const server = http.createServer((req, res) => {
     error: "Route not found"
   }));
 });
-
-// if (require.main === module) {
-//   server.listen(PORT, () => {
-//     console.log(`Server running on port ${PORT}`);
-//   });
-// }
-
-// module.exports = server;
 
 if (require.main === module) {
   server.listen(PORT, () => {

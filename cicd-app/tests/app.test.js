@@ -16,7 +16,8 @@ test("GET / returns application information", async () => {
 
   const data = await response.json();
   assert.equal(data.application, "AWS CI/CD Portfolio API");
-  assert.equal(data.version, "1.0.0");
+  assert.equal(data.version, "1.1.0");
+  assert.equal(data.message, "Application deployed successfully through CI/CD");
 });
 
 test("GET /health returns healthy status", async () => {
