@@ -19,6 +19,7 @@ resource "aws_ecr_repository" "cicd_app" {
   }
 }
 
+
 resource "aws_ecr_lifecycle_policy" "cicd_app" {
   repository = aws_ecr_repository.cicd_app.name
 
@@ -26,12 +27,28 @@ resource "aws_ecr_lifecycle_policy" "cicd_app" {
     rules = [
       {
         rulePriority = 1
-        description  = "Keep only the latest 3 images"
+        description  = "Retain the latest 5 tagged application images"
 
         selection = {
-          tagStatus   = "any"
-          countType   = "imageCountMoreThan"
-          countNumber = 3
+          tagStatus      = "tagged"
+          tagPatternList = ["*"]
+          countType      = "imageCountMoreThan"
+          countNumber    = 5
+        }
+
+        action = {
+          type = "expire"
+        }
+      },
+      {
+        rulePriority = 2
+        description  = "Expire eligible untagged images older than 7 days"
+
+        selection = {
+          tagStatus   = "untagged"
+          countType   = "sinceImagePushed"
+          countUnit   = "days"
+          countNumber = 7
         }
 
         action = {
